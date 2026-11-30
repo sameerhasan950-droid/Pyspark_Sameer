@@ -1,0 +1,15 @@
+shuffled_hash_df = sales_df.alias("s").join(
+    product_df.alias("p").hint("SHUFFLE_HASH"),
+    col("s.product_id") == col("p.product_id"),
+    "inner"
+).select(
+    col("s.sale_id"),
+    col("p.product_name"),
+    col("s.sales_amount")
+)
+
+print("SHUFFLED HASH JOIN")
+shuffled_hash_df.show(truncate=False)
+
+print("SHUFFLED HASH JOIN EXECUTION PLAN")
+shuffled_hash_df.explain(mode="formatted")
