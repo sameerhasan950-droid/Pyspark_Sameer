@@ -1,0 +1,239 @@
+Setup: This setup will be done only at once rest only techniques will be applied.
+
+import time
+from pyspark.sql import functions as F
+from pyspark.sql.types import DoubleType
+import pandas as pd
+
+print(f"Spark version: {spark.version}")
+
+# All benchmark results accumulate here: label -> wall-clock seconds
+results = {}
+
+
+def bench(label, fn):
+    """Run ONE Spark action (fn) and record its wall-clock time in `results`."""
+    t0 = time.time()
+    out = fn()
+    elapsed = time.time() - t0
+    results[label] = elapsed
+    print(f"⏱  {label:<55s} {elapsed:7.2f}s")
+    return out
+
+
+def compare(bad_label, good_label):
+    """Print the side-by-side comparison for one technique."""
+    b, g = results[bad_label], results[good_label]
+    print()
+    print("=" * 70)
+    print(f"  UNOPTIMIZED: {b:6.2f}s    OPTIMIZED: {g:6.2f}s    → {b / g:5.1f}x faster")
+    print("=" * 70)
+    print()
+
+
+# ── Large fact table: 5M transactions ────────────────────────────────────
+fact = (
+    spark.range(5_000_000)
+    .withColumn("customer_id", (F.col("id") % 2_000_000).cast("int"))
+    .withColumn("amount", F.round(F.rand(seed=42) * 500 + 10, 2))
+    .withColumn("fee", F.round(F.rand(seed=7) * 20, 2))
+    .withColumn("channel", F.when(F.rand(seed=3) < 0.5, "web").otherwise("app"))
+    .withColumn("status", F.when(F.col("id") % 3 == 0, "completed").otherwise("pending"))
+)
+fact.cache()
+_ = fact.count()  # materialize once (setup, not a benchmark)
+
+# ── Wide dimension table: 3M rows — bigger than the ~10MB auto-broadcast limit ──
+customers_wide = (
+    spark.range(3_000_000)
+    .withColumnRenamed("id", "customer_id")
+    .withColumn("region", F.concat(F.lit("region_"), (F.col("customer_id") % 50).cast("string")))
+    .withColumn("country", F.concat(F.lit("country_"), (F.col("customer_id") % 20).cast("string")))
+    .withColumn("segment", F.concat(F.lit("segment_"), (F.col("customer_id") % 7).cast("string")))
+)
+customers_wide.cache()
+_ = customers_wide.count()
+
+# ── Skewed events: 95% of rows share the single key "HOT_KEY" ─────────────
+skewed_events = (
+    spark.range(4_000_000)
+    .withColumn("amount", F.rand(seed=3) * 1000)
+    .withColumn(
+        "key",
+        F.when(F.rand(seed=1) < 0.95, F.lit("HOT_KEY"))
+        .otherwise(F.concat(F.lit("k_"), (F.col("id") % 20_000).cast("string"))),
+    )
+)
+skewed_events.cache()
+_ = skewed_events.count()
+
+2) Techniques::
+a) UDF VS Native Expresssions:
+
+# ❌ UNOPTIMIZED — Python UDF: every row round-trips JVM → Python worker → JVM
+@F.udf(DoubleType())
+def risk_score_udf(amount, customer_id):
+    # stands in for realistic per-row Python work (regex, JSON parsing, model scoring...)
+    score = 0.0
+    for i in range(20):
+        score += (amount * (customer_id + i)) % 97.3
+    return score / 20
+
+
+scored_udf = fact.withColumn("risk", risk_score_udf(F.col("amount"), F.col("customer_id")))
+
+udf_row = bench("t1_udf", lambda: scored_udf.agg(F.avg("risk").alias("avg_risk")).first())
+print(f"avg risk (UDF):    {udf_row['avg_risk']:.6f}")
+
+
+# ✅ OPTIMIZED — identical math as a NATIVE column expression (JVM + Photon only)
+scored_native = fact.withColumn(
+    "risk",
+    F.expr("""
+        aggregate(
+            sequence(0, 19), 0D,
+            (acc, i) -> acc + pmod(amount * (customer_id + i), 97.3)
+        ) / 20
+    """),
+)
+
+native_row = bench("t1_native", lambda: scored_native.agg(F.avg("risk").alias("avg_risk")).first())
+print(f"avg risk (native): {native_row['avg_risk']:.6f}")
+compare("t1_udf", "t1_native")
+plain_range = spark.range(4_000_000).withColumn("v", F.col("id") % 100)
+plain_range.cache()
+_ = plain_range.count()
+
+b) Cashe Reuse:
+# ❌ UNOPTIMIZED — three actions, each one RE-EXECUTES the whole lineage (UDF included)
+def three_actions(df):
+    """Three different analyses over the SAME (expensive) DataFrame."""
+    df.agg(F.avg("risk")).first()  # 1) avg risk
+    df.groupBy("channel").agg(F.max("risk").alias("max_risk")) \
+      .orderBy(F.desc("max_risk")).limit(5).collect()  # 2) max risk per channel
+    df.filter("risk > 48").count()  # 3) high-risk count
+
+
+bench("t2_nocache", lambda: three_actions(scored_udf))
+
+
+# ✅ OPTIMIZED — cache() once: the expensive UDF lineage runs ONE time, actions read from cache
+scored_udf.cache()
+bench("t2_cache_warmup", lambda: scored_udf.count())  # materialize the cache (unavoidable cost)
+
+bench("t2_cache", lambda: three_actions(scored_udf))
+compare("t2_nocache", "t2_cache")
+
+scored_udf.unpersist()
+
+c) Broadcast join:
+# ❌ UNOPTIMIZED — both sides get shuffled by join key (sort-merge join)
+bench(
+    "t3_shuffle",
+    lambda: fact.join(customers_wide, "customer_id")
+    .agg(F.sum("amount").alias("total_sales"))
+    .first(),
+)
+
+
+# ✅ OPTIMIZED — broadcast the dimension: zero shuffle of the 5M-row fact table
+bench(
+    "t3_broadcast",
+    lambda: fact.join(F.broadcast(customers_wide), "customer_id")
+    .agg(F.sum("amount").alias("total_sales"))
+    .first(),
+)
+compare("t3_shuffle", "t3_broadcast")
+
+d) Filter Column before Join:
+
+# ❌ UNOPTIMIZED — join EVERYTHING first (all rows, all columns), filter at the very end
+result_bad = bench(
+    "t4_bad",
+    lambda: fact.join(customers_wide, "customer_id")
+    .filter("status = 'completed' AND region = 'region_1'")
+    .agg(F.sum("amount").alias("total"))
+    .first(),
+)
+print(f"total sales (bad):  {result_bad['total']:,.2f}")
+
+
+# ✅ OPTIMIZED — filter & project BOTH sides before the join: fewer rows, fewer columns in the shuffle
+result_good = bench(
+    "t4_good",
+    lambda: fact.filter("status = 'completed'")  # fewer fact rows enter the join
+    .select("customer_id", "amount")  # drop columns the join doesn't need
+    .join(
+        customers_wide.filter("region = 'region_1'").select("customer_id"),
+        "customer_id",
+    )
+    .agg(F.sum("amount").alias("total"))
+    .first(),
+)
+print(f"total sales (good): {result_good['total']:,.2f}")
+compare("t4_bad", "t4_good")
+
+print("All dummy datasets created and materialized ✔")
+
+e) Skew Salting:
+
+# ❌ UNOPTIMIZED — groupBy a heavily skewed key: one straggler task gets 95% of the data
+bench(
+    "t5_skewed",
+    lambda: skewed_events.groupBy("key")
+    .agg(F.sum("amount").alias("total"))
+    .orderBy(F.desc("total"))
+    .limit(5)
+    .collect(),
+)
+
+
+# ✅ OPTIMIZED — SALT the key: split the hot key over 64 partitions, then combine the partials
+SALTS = 64
+
+salted = skewed_events.withColumn("salt", F.pmod(F.hash(F.col("id")), F.lit(SALTS)))
+
+bench(
+    "t5_salted",
+    lambda: salted.groupBy("key", "salt")  # stage 1: hot key spread over 64 partitions
+    .agg(F.sum("amount").alias("partial"))
+    .groupBy("key")  # stage 2: tiny re-aggregation per key
+    .agg(F.sum("partial").alias("total"))
+    .orderBy(F.desc("total"))
+    .limit(5)
+    .collect(),
+)
+compare("t5_skewed", "t5_salted")
+
+f) Coalensce and Repartitioning
+
+# ❌ UNOPTIMIZED — repartition() to REDUCE partitions: pays for a full shuffle it doesn't need
+bench("t6_repartition", lambda: plain_range.repartition(4).count())
+
+
+# ✅ OPTIMIZED — coalesce() to reduce partitions: merges them in place, zero shuffle
+bench("t6_coalesce", lambda: plain_range.coalesce(4).count())
+compare("t6_repartition", "t6_coalesce")
+
+g) Spark Aggregation and Collect to Driver:
+
+# ❌ UNOPTIMIZED — pull 1M rows to the driver as Python objects, loop in single-threaded Python
+subset = fact.limit(1_000_000)
+
+
+def total_via_driver():
+    rows = subset.select("amount").collect()  # 1M Row objects on ONE machine
+    total = 0.0
+    for r in rows:  # plain Python loop
+        total += r["amount"]
+    return total
+
+
+t_collect = bench("t7_collect", total_via_driver)
+print(f"total (driver loop): {t_collect:,.2f}")
+
+
+# ✅ OPTIMIZED — Spark aggregates in parallel across executors; ONE row crosses to the driver
+t_agg_row = bench("t7_agg", lambda: subset.agg(F.sum("amount").alias("total")).first())
+print(f"total (Spark agg):   {t_agg_row['total']:,.2f}")
+compare("t7_collect", "t7_agg")
