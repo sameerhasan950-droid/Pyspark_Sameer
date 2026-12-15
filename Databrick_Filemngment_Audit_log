@@ -1,0 +1,911 @@
+# ============================================================
+# DATABRICKS FILE SYSTEM UTILITIES - dbutils.fs
+# Project: Rossmann Retail Sales Analytics
+# Catalog: rossmann
+# Schema: bronze
+# Volume: retail_files
+# Execute sequentially in a Databricks Python notebook.
+# Requires permission to create and write to volumes.
+# Existing Bronze tables are not modified.
+# ============================================================
+
+import json
+from datetime import datetime
+
+
+# ============================================================
+# 1. CREATE UNITY CATALOG VOLUME
+# Why: Store CSV, JSON, configuration and audit log files.
+# ============================================================
+
+spark.sql("""
+CREATE VOLUME IF NOT EXISTS rossmann.bronze.retail_files
+""")
+
+base_path = "/Volumes/rossmann/bronze/retail_files"
+
+batch_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+
+# ============================================================
+# 2. dbutils.fs.help()
+# Why: Display all available file system commands.
+# ============================================================
+
+dbutils.fs.help()
+
+
+# ============================================================
+# 3. dbutils.fs.help("command")
+# Why: Understand the syntax and parameters of a command.
+# ============================================================
+
+dbutils.fs.help("ls")
+dbutils.fs.help("cp")
+dbutils.fs.help("mv")
+dbutils.fs.help("rm")
+dbutils.fs.help("put")
+
+
+# ============================================================
+# 4. dbutils.fs.ls()
+# Why: List files and directories inside a volume.
+# ============================================================
+
+display(dbutils.fs.ls(base_path))
+
+
+# ============================================================
+# 5. dbutils.fs.mkdirs()
+# Why: Create directories for organizing project files.
+# ============================================================
+
+dbutils.fs.mkdirs(f"{base_path}/landing")
+dbutils.fs.mkdirs(f"{base_path}/bronze")
+dbutils.fs.mkdirs(f"{base_path}/silver")
+dbutils.fs.mkdirs(f"{base_path}/gold")
+dbutils.fs.mkdirs(f"{base_path}/archive")
+dbutils.fs.mkdirs(f"{base_path}/backup")
+dbutils.fs.mkdirs(f"{base_path}/config")
+dbutils.fs.mkdirs(f"{base_path}/logs")
+dbutils.fs.mkdirs(f"{base_path}/rejected")
+dbutils.fs.mkdirs(f"{base_path}/temp")
+
+display(dbutils.fs.ls(base_path))
+
+
+# ============================================================
+# 6. EXPORT EXISTING ROSSMANN TABLES INTO CSV FILES
+# Why: Create physical source files for file system operations.
+# Spark creates directories containing CSV part files.
+# ============================================================
+
+tables = [
+    "train",
+    "test",
+    "store",
+    "sample_submission"
+]
+
+for table in tables:
+
+    df = spark.table(f"rossmann.bronze.{table}")
+
+    df.write \
+        .mode("overwrite") \
+        .option("header", True) \
+        .csv(f"{base_path}/landing/{table}")
+
+    print(f"Exported: {table}")
+
+
+# ============================================================
+# 7. dbutils.fs.put() - CREATE A TEXT FILE
+# Why: Create pipeline status files and control files.
+# True allows overwriting an existing file.
+# ============================================================
+
+dbutils.fs.put(
+    f"{base_path}/logs/status.txt",
+    "Rossmann pipeline started",
+    True
+)
+
+
+# ============================================================
+# 8. dbutils.fs.put() - CREATE A CSV FILE
+# Why: Generate sample retail data for testing.
+# ============================================================
+
+csv_data = """Store,Date,Sales,Customers,Open,Promo
+1,2026-12-01,5000,250,1,1
+2,2026-12-01,7500,350,1,0
+3,2026-12-01,8500,400,1,1
+4,2026-12-01,6000,300,1,0
+5,2026-12-01,9500,450,1,1"""
+
+dbutils.fs.put(
+    f"{base_path}/landing/daily_sales.csv",
+    csv_data,
+    True
+)
+
+
+# ============================================================
+# 9. dbutils.fs.put() - CREATE A JSON CONFIGURATION FILE
+# Why: Avoid hardcoding catalog, schema and table names
+# across multiple notebooks.
+# ============================================================
+
+config = {
+    "catalog": "rossmann",
+    "schema": "bronze",
+    "source_tables": [
+        "train",
+        "test",
+        "store",
+        "sample_submission"
+    ],
+    "file_format": "csv",
+    "environment": "DEV"
+}
+
+dbutils.fs.put(
+    f"{base_path}/config/pipeline_config.json",
+    json.dumps(config, indent=4),
+    True
+)
+
+display(dbutils.fs.ls(f"{base_path}/config"))
+
+
+# ============================================================
+# 10. dbutils.fs.head()
+# Why: Preview file contents without loading the entire file.
+# The second parameter represents maximum bytes to read.
+# ============================================================
+
+content = dbutils.fs.head(
+    f"{base_path}/landing/daily_sales.csv",
+    1000
+)
+
+print(content)
+
+
+# ============================================================
+# 11. READ JSON CONFIGURATION USING dbutils.fs.head()
+# Why: Dynamically retrieve pipeline configuration.
+# ============================================================
+
+config_content = dbutils.fs.head(
+    f"{base_path}/config/pipeline_config.json",
+    10000
+)
+
+pipeline_config = json.loads(config_content)
+
+print("Catalog:", pipeline_config["catalog"])
+print("Schema:", pipeline_config["schema"])
+print("Environment:", pipeline_config["environment"])
+print("Source Tables:", pipeline_config["source_tables"])
+
+
+# ============================================================
+# 12. dbutils.fs.cp() - COPY A SINGLE FILE
+# Why: Preserve the original file and create a processing copy.
+# ============================================================
+
+dbutils.fs.cp(
+    f"{base_path}/landing/daily_sales.csv",
+    f"{base_path}/bronze/daily_sales_{batch_id}.csv"
+)
+
+display(dbutils.fs.ls(f"{base_path}/bronze"))
+
+
+# ============================================================
+# 13. dbutils.fs.cp() - COPY AN ENTIRE DIRECTORY
+# Why: Copy all CSV part files belonging to a dataset.
+# True enables recursive copying.
+# ============================================================
+
+dbutils.fs.cp(
+    f"{base_path}/landing/train",
+    f"{base_path}/bronze/train_{batch_id}",
+    True
+)
+
+
+# ============================================================
+# 14. COPY MULTIPLE DATASET DIRECTORIES
+# Why: Automate file copying for multiple source datasets.
+# ============================================================
+
+for table in ["test", "store", "sample_submission"]:
+
+    source = f"{base_path}/landing/{table}"
+
+    destination = f"{base_path}/bronze/{table}_{batch_id}"
+
+    copied = dbutils.fs.cp(
+        source,
+        destination,
+        True
+    )
+
+    print(f"{table}: Copied = {copied}")
+
+
+# ============================================================
+# 15. dbutils.fs.mv() - MOVE A SINGLE FILE
+# Why: Archive successfully processed files and prevent
+# duplicate ingestion.
+# ============================================================
+
+dbutils.fs.mv(
+    f"{base_path}/landing/daily_sales.csv",
+    f"{base_path}/archive/daily_sales_{batch_id}.csv"
+)
+
+display(dbutils.fs.ls(f"{base_path}/archive"))
+
+
+# ============================================================
+# 16. dbutils.fs.mv() - RENAME A FILE
+# Why: Standardize file naming conventions.
+# ============================================================
+
+dbutils.fs.mv(
+    f"{base_path}/logs/status.txt",
+    f"{base_path}/logs/pipeline_status_{batch_id}.txt"
+)
+
+
+# ============================================================
+# 17. dbutils.fs.mv() - MOVE AN ENTIRE DIRECTORY
+# Why: Archive complete datasets after processing.
+# True enables recursive movement.
+# ============================================================
+
+dbutils.fs.mv(
+    f"{base_path}/landing/train",
+    f"{base_path}/archive/train_{batch_id}",
+    True
+)
+
+
+# ============================================================
+# 18. CREATE A BACKUP DIRECTORY
+# Why: Preserve Bronze data for recovery and reprocessing.
+# ============================================================
+
+dbutils.fs.cp(
+    f"{base_path}/bronze",
+    f"{base_path}/backup/bronze_{batch_id}",
+    True
+)
+
+display(dbutils.fs.ls(f"{base_path}/backup"))
+
+
+# ============================================================
+# 19. RETRIEVE FILE METADATA
+# Why: Collect file name, path, size and modification time
+# for auditing and monitoring.
+# ============================================================
+
+files = dbutils.fs.ls(
+    f"{base_path}/bronze/train_{batch_id}"
+)
+
+for file in files:
+
+    print("File Name:", file.name)
+
+    print("File Path:", file.path)
+
+    print("Size in Bytes:", file.size)
+
+    print("Size in MB:", round(file.size / (1024 ** 2), 2))
+
+    print(
+        "Modified Time:",
+        datetime.fromtimestamp(file.modificationTime / 1000)
+    )
+
+    print("Is File:", file.isFile())
+
+    print("Is Directory:", file.isDir())
+
+    print("-" * 60)
+
+
+# ============================================================
+# 20. FILTER FILES BY EXTENSION
+# Why: Process only supported file formats.
+# ============================================================
+
+files = dbutils.fs.ls(
+    f"{base_path}/bronze/train_{batch_id}"
+)
+
+csv_files = [
+    file.path
+    for file in files
+    if file.isFile() and file.name.endswith(".csv")
+]
+
+for file in csv_files:
+
+    print(file)
+
+
+# ============================================================
+# 21. CHECK WHETHER A FILE EXISTS
+# Why: Validate file availability before pipeline execution.
+# dbutils.fs does not provide a dedicated exists() command.
+# ============================================================
+
+files = dbutils.fs.ls(f"{base_path}/config")
+
+file_exists = any(
+    file.name == "pipeline_config.json"
+    for file in files
+)
+
+if file_exists:
+
+    print("Configuration file exists")
+
+else:
+
+    print("Configuration file does not exist")
+
+
+# ============================================================
+# 22. CHECK WHETHER A DIRECTORY EXISTS
+# Why: Validate required dataset directories.
+# ============================================================
+
+directories = dbutils.fs.ls(f"{base_path}/bronze")
+
+directory_exists = any(
+    file.isDir()
+    and file.name.rstrip("/") == f"train_{batch_id}"
+    for file in directories
+)
+
+print("Train directory exists:", directory_exists)
+
+
+# ============================================================
+# 23. IDENTIFY EMPTY FILES
+# Why: Prevent empty source files from entering the pipeline.
+# ============================================================
+
+dbutils.fs.put(
+    f"{base_path}/temp/empty_file.csv",
+    "",
+    True
+)
+
+files = dbutils.fs.ls(f"{base_path}/temp")
+
+for file in files:
+
+    if file.isFile() and file.size == 0:
+
+        print("EMPTY FILE:", file.name)
+
+    elif file.isFile():
+
+        print("VALID FILE:", file.name)
+
+
+# ============================================================
+# 24. MOVE EMPTY FILES INTO THE REJECTED DIRECTORY
+# Why: Quarantine invalid files for further investigation.
+# ============================================================
+
+files = dbutils.fs.ls(f"{base_path}/temp")
+
+for file in files:
+
+    if file.isFile() and file.size == 0:
+
+        dbutils.fs.mv(
+            file.path,
+            f"{base_path}/rejected/{batch_id}_{file.name}"
+        )
+
+        print("Rejected:", file.name)
+
+
+# ============================================================
+# 25. COUNT FILES IN A DIRECTORY
+# Why: Validate the number of files received for processing.
+# ============================================================
+
+files = dbutils.fs.ls(
+    f"{base_path}/bronze/train_{batch_id}"
+)
+
+file_count = sum(
+    1 for file in files
+    if file.isFile()
+)
+
+directory_count = sum(
+    1 for file in files
+    if file.isDir()
+)
+
+print("Total Files:", file_count)
+
+print("Total Directories:", directory_count)
+
+
+# ============================================================
+# 26. CALCULATE TOTAL FILE SIZE
+# Why: Monitor incoming data volume and storage utilization.
+# ============================================================
+
+files = dbutils.fs.ls(
+    f"{base_path}/bronze/train_{batch_id}"
+)
+
+total_size = sum(
+    file.size
+    for file in files
+    if file.isFile()
+)
+
+print("Total Bytes:", total_size)
+
+print("Total KB:", round(total_size / 1024, 2))
+
+print("Total MB:", round(total_size / (1024 ** 2), 2))
+
+print("Total GB:", round(total_size / (1024 ** 3), 2))
+
+
+# ============================================================
+# 27. CALCULATE DIRECTORY SIZE RECURSIVELY
+# Why: Calculate the size of files across nested directories.
+# ============================================================
+
+def calculate_directory_size(path):
+
+    total_size = 0
+
+    for file in dbutils.fs.ls(path):
+
+        if file.isDir():
+
+            total_size += calculate_directory_size(file.path)
+
+        else:
+
+            total_size += file.size
+
+    return total_size
+
+
+bronze_size = calculate_directory_size(
+    f"{base_path}/bronze"
+)
+
+print(
+    "Bronze Storage in MB:",
+    round(bronze_size / (1024 ** 2), 2)
+)
+
+
+# ============================================================
+# 28. IDENTIFY THE LATEST MODIFIED FILE
+# Why: Identify the most recently modified source file.
+# Modification time alone is not a reliable production
+# incremental ingestion checkpoint.
+# ============================================================
+
+files = dbutils.fs.ls(
+    f"{base_path}/bronze/train_{batch_id}"
+)
+
+valid_files = [
+    file for file in files
+    if file.isFile() and file.name.endswith(".csv")
+]
+
+if valid_files:
+
+    latest_file = max(
+        valid_files,
+        key=lambda file: file.modificationTime
+    )
+
+    print("Latest File:", latest_file.name)
+
+    print("File Path:", latest_file.path)
+
+    print(
+        "Modified Time:",
+        datetime.fromtimestamp(
+            latest_file.modificationTime / 1000
+        )
+    )
+
+
+# ============================================================
+# 29. IDENTIFY THE LARGEST FILE
+# Why: Identify large files that may require optimization.
+# ============================================================
+
+if valid_files:
+
+    largest_file = max(
+        valid_files,
+        key=lambda file: file.size
+    )
+
+    print("Largest File:", largest_file.name)
+
+    print(
+        "Size in MB:",
+        round(largest_file.size / (1024 ** 2), 2)
+    )
+
+
+# ============================================================
+# 30. SORT FILES BY SIZE
+# Why: Analyze file size distribution.
+# ============================================================
+
+sorted_files = sorted(
+    valid_files,
+    key=lambda file: file.size,
+    reverse=True
+)
+
+for file in sorted_files:
+
+    print(
+        file.name,
+        round(file.size / (1024 ** 2), 2),
+        "MB"
+    )
+
+
+# ============================================================
+# 31. RECURSIVELY LIST ALL FILES
+# Why: Discover files inside multiple nested directories.
+# ============================================================
+
+def list_all_files(path):
+
+    result = []
+
+    for file in dbutils.fs.ls(path):
+
+        if file.isDir():
+
+            result.extend(list_all_files(file.path))
+
+        else:
+
+            result.append(file.path)
+
+    return result
+
+
+all_files = list_all_files(
+    f"{base_path}/bronze"
+)
+
+for file in all_files:
+
+    print(file)
+
+
+# ============================================================
+# 32. GENERATE FILE METADATA AS A SPARK DATAFRAME
+# Why: Convert file metadata into structured audit records.
+# ============================================================
+
+def collect_file_metadata(path):
+
+    records = []
+
+    for file in dbutils.fs.ls(path):
+
+        if file.isDir():
+
+            records.extend(
+                collect_file_metadata(file.path)
+            )
+
+        else:
+
+            records.append((
+                file.name,
+                file.path,
+                int(file.size),
+                datetime.fromtimestamp(file.modificationTime / 1000)
+            ))
+
+    return records
+
+
+metadata = collect_file_metadata(
+    f"{base_path}/bronze"
+)
+
+metadata_df = spark.createDataFrame(
+    metadata,
+    """
+    file_name STRING,
+    file_path STRING,
+    file_size_bytes LONG,
+    modified_time TIMESTAMP
+    """
+)
+
+display(metadata_df)
+
+
+# ============================================================
+# 33. READ FILES USING DYNAMIC CONFIGURATION
+# Why: Process multiple datasets without hardcoding paths.
+# ============================================================
+
+for table in pipeline_config["source_tables"]:
+
+    source_path = f"{base_path}/bronze/{table}_{batch_id}"
+
+    df = spark.read \
+        .option("header", True) \
+        .option("inferSchema", True) \
+        .csv(source_path)
+
+    print("Dataset:", table)
+
+    print("Record Count:", df.count())
+
+    print("Column Count:", len(df.columns))
+
+    display(df.limit(5))
+
+
+# ============================================================
+# 34. GENERATE INGESTION AUDIT LOGS
+# Why: Track dataset counts, file sizes and processing status.
+# ============================================================
+
+audit_logs = []
+
+for table in pipeline_config["source_tables"]:
+
+    try:
+
+        source_path = f"{base_path}/bronze/{table}_{batch_id}"
+
+        df = spark.read \
+            .option("header", True) \
+            .option("inferSchema", True) \
+            .csv(source_path)
+
+        audit_logs.append({
+            "batch_id": batch_id,
+            "catalog": "rossmann",
+            "schema": "bronze",
+            "dataset": table,
+            "source_path": source_path,
+            "record_count": df.count(),
+            "column_count": len(df.columns),
+            "file_size_bytes": calculate_directory_size(source_path),
+            "processing_time": datetime.now().isoformat(),
+            "status": "SUCCESS"
+        })
+
+    except Exception as e:
+
+        audit_logs.append({
+            "batch_id": batch_id,
+            "dataset": table,
+            "processing_time": datetime.now().isoformat(),
+            "status": "FAILED",
+            "error": str(e)
+        })
+
+
+dbutils.fs.put(
+    f"{base_path}/logs/ingestion_{batch_id}.json",
+    json.dumps(audit_logs, indent=4),
+    True
+)
+
+
+# ============================================================
+# 35. READ INGESTION AUDIT LOGS
+# Why: Monitor pipeline execution and identify failures.
+# ============================================================
+
+audit_df = spark.read \
+    .option("multiLine", True) \
+    .json(f"{base_path}/logs/ingestion_{batch_id}.json")
+
+display(audit_df)
+
+
+# ============================================================
+# 36. dbutils.fs.rm() - DELETE A SINGLE FILE
+# Why: Remove unwanted temporary files.
+# ============================================================
+
+dbutils.fs.put(
+    f"{base_path}/temp/sample_delete.txt",
+    "Temporary data",
+    True
+)
+
+dbutils.fs.rm(
+    f"{base_path}/temp/sample_delete.txt"
+)
+
+
+# ============================================================
+# 37. dbutils.fs.rm() - DELETE A DIRECTORY RECURSIVELY
+# Why: Clean up temporary processing directories.
+# WARNING: True deletes the directory and all its contents.
+# Only a dedicated demonstration directory is deleted here.
+# ============================================================
+
+cleanup_path = f"{base_path}/temp/cleanup_{batch_id}"
+
+dbutils.fs.mkdirs(cleanup_path)
+
+dbutils.fs.put(
+    f"{cleanup_path}/sample.txt",
+    "Temporary data",
+    True
+)
+
+dbutils.fs.rm(
+    cleanup_path,
+    True
+)
+
+
+# ============================================================
+# 38. UPDATE PIPELINE STATUS FILE
+# Why: Maintain the final status of the current pipeline.
+# ============================================================
+
+pipeline_status = (
+    "SUCCESS"
+    if all(log["status"] == "SUCCESS" for log in audit_logs)
+    else "FAILED"
+)
+
+status = {
+    "pipeline_name": "Rossmann Retail Ingestion",
+    "batch_id": batch_id,
+    "status": pipeline_status,
+    "total_datasets": len(audit_logs),
+    "successful_datasets": sum(
+        log["status"] == "SUCCESS" for log in audit_logs
+    ),
+    "failed_datasets": sum(
+        log["status"] == "FAILED" for log in audit_logs
+    ),
+    "completion_time": datetime.now().isoformat()
+}
+
+dbutils.fs.put(
+    f"{base_path}/logs/pipeline_status_{batch_id}.json",
+    json.dumps(status, indent=4),
+    True
+)
+
+
+# ============================================================
+# 39. DISPLAY FINAL PIPELINE STATUS
+# Why: Verify whether the ingestion pipeline completed.
+# ============================================================
+
+print(
+    dbutils.fs.head(
+        f"{base_path}/logs/pipeline_status_{batch_id}.json",
+        10000
+    )
+)
+
+
+# ============================================================
+# 40. VERIFY COMPLETE PROJECT FILE SYSTEM
+# Why: Validate the final directory structure.
+# ============================================================
+
+print("LANDING DIRECTORY")
+display(dbutils.fs.ls(f"{base_path}/landing"))
+
+print("BRONZE DIRECTORY")
+display(dbutils.fs.ls(f"{base_path}/bronze"))
+
+print("ARCHIVE DIRECTORY")
+display(dbutils.fs.ls(f"{base_path}/archive"))
+
+print("BACKUP DIRECTORY")
+display(dbutils.fs.ls(f"{base_path}/backup"))
+
+print("CONFIG DIRECTORY")
+display(dbutils.fs.ls(f"{base_path}/config"))
+
+print("LOGS DIRECTORY")
+display(dbutils.fs.ls(f"{base_path}/logs"))
+
+print("REJECTED DIRECTORY")
+display(dbutils.fs.ls(f"{base_path}/rejected"))
+
+
+# ============================================================
+# LEGACY DBFS MOUNT COMMANDS
+# These commands are for supported legacy DBFS environments.
+# Not required for Unity Catalog Volumes.
+# May be unavailable in Databricks Free Edition.
+# ============================================================
+
+# List existing mount points
+# display(dbutils.fs.mounts())
+
+# Mount external cloud storage
+# dbutils.fs.mount(
+#     source="<cloud-storage-source>",
+#     mount_point="/mnt/retail",
+#     extra_configs={}
+# )
+
+# Update an existing mount
+# dbutils.fs.updateMount(
+#     source="<cloud-storage-source>",
+#     mount_point="/mnt/retail",
+#     extra_configs={}
+# )
+
+# Refresh mount information
+# dbutils.fs.refreshMounts()
+
+# Remove an existing mount
+# dbutils.fs.unmount("/mnt/retail")
+
+
+# ============================================================
+# SUMMARY OF dbutils.fs COMMANDS
+# ============================================================
+
+# dbutils.fs.help()          - Display available commands
+# dbutils.fs.ls()            - List files and directories
+# dbutils.fs.mkdirs()        - Create directories
+# dbutils.fs.put()           - Create or overwrite files
+# dbutils.fs.head()          - Preview file contents
+# dbutils.fs.cp()            - Copy files and directories
+# dbutils.fs.mv()            - Move or rename files
+# dbutils.fs.rm()            - Delete files and directories
+# dbutils.fs.mount()         - Mount external storage (legacy)
+# dbutils.fs.mounts()        - List mount points (legacy)
+# dbutils.fs.updateMount()   - Update mount points (legacy)
+# dbutils.fs.refreshMounts() - Refresh mount information (legacy)
+# dbutils.fs.unmount()       - Remove mount points (legacy)
+
+# ============================================================
+# NOTES
+# 1. These are 40 practical examples, not 40 distinct commands.
+# 2. All active examples use Unity Catalog Volumes.
+# 3. Legacy mount commands are intentionally commented out.
+# 4. Existing rossmann.bronze tables are read but not modified.
+# 5. Landing CSV exports are overwritten when rerunning.
+# 6. This code has not been executed in your workspace.
+# 7. Production pipelines require additional error handling,
+#    schema validation, checkpointing and idempotency.
+# ============================================================
