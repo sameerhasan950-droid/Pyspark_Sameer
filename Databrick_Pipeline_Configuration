@@ -909,3 +909,205 @@ display(dbutils.fs.ls(f"{base_path}/rejected"))
 # 7. Production pipelines require additional error handling,
 #    schema validation, checkpointing and idempotency.
 # ============================================================
+
+
+# ============================================================
+# DATABRICKS INPUT PARAMETERS - dbutils.widgets
+# Project: Rossmann Retail Sales Analytics
+# Catalog: rossmann
+# Schema: bronze
+#
+# PURPOSE:
+# Widgets are used to parameterize Databricks notebooks.
+# Instead of hardcoding values, users can provide inputs
+# dynamically through notebook widgets or job parameters.
+#
+# TYPES OF WIDGETS:
+# 1. Text
+# 2. Dropdown
+# 3. Combobox
+# 4. Multiselect
+#
+# Execute each example sequentially in separate notebook cells.
+# All widget values are returned as strings.
+# Examples assume your existing Rossmann tables are available.
+# ============================================================
+
+
+# ============================================================
+# EXAMPLE 1: CREATE A TEXT WIDGET
+# ============================================================
+# Why we use:
+# To allow users to enter a value dynamically.
+# Here, the catalog name is passed as an input parameter.
+#
+# Syntax:
+# dbutils.widgets.text(name, defaultValue, label)
+#
+# name         : Internal widget name
+# defaultValue : Default input value
+# label        : Display name in the notebook
+# ============================================================
+
+dbutils.widgets.text(
+    "catalog",
+    "rossmann",
+    "Select Catalog"
+)
+
+# Retrieve the widget value
+catalog = dbutils.widgets.get("catalog")
+
+print("Selected Catalog:", catalog)
+
+
+# ============================================================
+# EXAMPLE 2: CREATE A DROPDOWN WIDGET
+# ============================================================
+# Why we use:
+# To restrict users to a predefined set of valid values.
+# Useful for selecting environments, schemas and table names.
+#
+# Syntax:
+# dbutils.widgets.dropdown(name, defaultValue, choices, label)
+# ============================================================
+
+dbutils.widgets.dropdown(
+    "schema",
+    "bronze",
+    ["bronze", "default", "gold"],
+    "Select Schema"
+)
+
+schema = dbutils.widgets.get("schema")
+
+print("Selected Schema:", schema)
+
+
+# ============================================================
+# EXAMPLE 3: CREATE A COMBOBOX WIDGET
+# ============================================================
+# Why we use:
+# A combobox allows users to select an existing option
+# or manually enter a custom value.
+#
+# Unlike dropdown widgets, combobox widgets accept
+# values that are not present in the predefined list.
+# ============================================================
+
+dbutils.widgets.combobox(
+    "table_name",
+    "train",
+    ["train", "test", "store", "sample_submission", "ingestion_logs"],
+    "Select or Enter Table Name"
+)
+
+table_name = dbutils.widgets.get("table_name")
+
+print("Selected Table:", table_name)
+
+
+# ============================================================
+# EXAMPLE 4: CREATE A MULTISELECT WIDGET
+# ============================================================
+# Why we use:
+# To allow users to select multiple values simultaneously.
+#
+# Real-time use case:
+# Process multiple Rossmann datasets in a single pipeline.
+#
+# Multiselect returns a comma-separated string.
+# Convert it into a Python list using split().
+# ============================================================
+
+dbutils.widgets.multiselect(
+    "source_tables",
+    "train",
+    ["train", "test", "store", "sample_submission"],
+    "Select Source Tables"
+)
+
+selected_tables = dbutils.widgets.get("source_tables")
+
+table_list = [
+    table.strip()
+    for table in selected_tables.split(",")
+    if table.strip()
+]
+
+print("Selected Tables:", table_list)
+
+
+# ============================================================
+# EXAMPLE 5: ENVIRONMENT PARAMETERIZATION
+# ============================================================
+# Why we use:
+# The same notebook can be executed in different environments
+# without changing the notebook source code.
+#
+# DEV  : Development environment
+# TEST : Testing environment
+# PROD : Production environment
+#
+# This example retrieves the environment parameter.
+# Actual environment-specific resources must be configured
+# separately in a production implementation.
+# ============================================================
+
+dbutils.widgets.dropdown(
+    "environment",
+    "DEV",
+    ["DEV", "TEST", "PROD"],
+    "Select Environment"
+)
+
+environment = dbutils.widgets.get("environment")
+
+if environment == "DEV":
+
+    print("Executing Development Pipeline")
+
+elif environment == "TEST":
+
+    print("Executing Testing Pipeline")
+
+elif environment == "PROD":
+
+    print("Executing Production Pipeline")
+
+
+# ============================================================
+# EXAMPLE 6: DYNAMIC TABLE READING
+# ============================================================
+# Why we use:
+# Instead of hardcoding a table name, dynamically construct
+# the fully qualified Unity Catalog table name.
+#
+# Unity Catalog naming convention:
+# catalog.schema.table
+#
+# Example:
+# rossmann.bronze.train
+#
+# Validate that the requested table exists before reading it.
+# ============================================================
+
+catalog = dbutils.widgets.get("catalog")
+
+schema = dbutils.widgets.get("schema")
+
+table_name = dbutils.widgets.get("table_name")
+
+full_table_name = f"{catalog}.{schema}.{table_name}"
+
+print("Reading Table:", full_table_name)
+
+if spark.catalog.tableExists(full_table_name):
+
+    df = spark.table(full_table_name)
+
+    display(df.limit(10))
+
+else:
+
+    print("Table does not exist:", full_table_name)
